@@ -396,6 +396,8 @@ class device_mesh:
         _physical_ids: Sequence[int] | None = None,
         _launch_shape: Sequence[int] | None = None,
         _launch_dim_names: Sequence[str] | None = None,
+        _physical_cluster_shape: Sequence[int] | None = None,
+        _physical_cluster_dim_names: Sequence[str] | None = None,
         _physical_shape: Sequence[int] | None = None,
         _physical_dim_names: Sequence[str] | None = None,
         _grid_group_axes: Sequence[int] | None = None,
@@ -412,6 +414,8 @@ class device_mesh:
             self._physical_shape = tuple(_physical_shape if _physical_shape is not None else self._launch_shape)
             self._physical_dim_names = tuple(
                 _physical_dim_names if _physical_dim_names is not None else self._launch_dim_names)
+            self.physical_cluster_shape = tuple(_physical_cluster_shape or ())
+            self.physical_cluster_dim_names = tuple(_physical_cluster_dim_names or ())
             self._grid_group_axes = None if _grid_group_axes is None else tuple(_grid_group_axes)
             self._grid_group_shape = None if _grid_group_shape is None else tuple(_grid_group_shape)
             return
@@ -426,12 +430,28 @@ class device_mesh:
         dim_names = []
         launch_shape = []
         launch_dim_names = []
+        physical_cluster_shape = []
+        physical_cluster_dim_names = []
+
+        level_names = [level_name for level_name, _ in topology.items()]
+        if "block_cluster" in level_names and "block" in level_names:
+            if FLAGTREE_BACKEND == "enflame":
+                raise ValueError(f"enflame does not support block_cluster and block at the same time.")
+
         for level_name, level_desc in topology.items():
             if not isinstance(level_name, str) or not level_name:
                 raise ValueError(f"invalid topology level name: {level_name!r}")
             level_shape, level_names = self._parse_level(level_name, level_desc)
             shape.extend(level_shape)
             dim_names.extend(level_names)
+            if level_name == "block_cluster":
+                if FLAGTREE_BACKEND == "enflame":
+                    invalid = [name for name in level_names if not name.startswith("cluster_")]
+                    if invalid:
+                        raise ValueError(f"enflame block_cluster axes must be named 'cluster_*', got {invalid}")
+                physical_cluster_shape.extend(level_shape)
+                physical_cluster_dim_names.extend(level_names)
+
             # Device and node coordinates identify the owning rank; they are
             # supplied by FlagCX and therefore are not dimensions of the
             # per-rank Triton launch grid.  Cluster and block coordinates are
@@ -448,10 +468,13 @@ class device_mesh:
         self._physical_ids = tuple(range(_prod(shape)))
         self._physical_shape = self._shape
         self._physical_dim_names = self._dim_names
+        self.physical_cluster_shape = tuple(physical_cluster_shape)
+        self.physical_cluster_dim_names = tuple(physical_cluster_dim_names)
         self._launch_shape = tuple(launch_shape)
         self._launch_dim_names = tuple(launch_dim_names)
         self._grid_group_axes = None
         self._grid_group_shape = None
+
 
     @staticmethod
     def _parse_level(level_name: str, level_desc: Any) -> tuple[list[int], list[str]]:
@@ -561,6 +584,8 @@ class device_mesh:
             _launch_dim_names=self._launch_dim_names,
             _physical_shape=self._physical_shape,
             _physical_dim_names=self._physical_dim_names,
+            _physical_cluster_shape=self.physical_cluster_shape,
+            _physical_cluster_dim_names=self.physical_cluster_dim_names,
             _grid_group_axes=axis_indices,
             _grid_group_shape=extents,
         )
@@ -593,6 +618,8 @@ class device_mesh:
             _launch_dim_names=self._launch_dim_names,
             _physical_shape=self._physical_shape,
             _physical_dim_names=self._physical_dim_names,
+            _physical_cluster_shape=self.physical_cluster_shape,
+            _physical_cluster_dim_names=self.physical_cluster_dim_names,
         )
 
     def _normalize_key(self, key: Any) -> tuple[Any, ...]:
@@ -656,6 +683,8 @@ class device_mesh:
             _launch_dim_names=self._launch_dim_names,
             _physical_shape=self._physical_shape,
             _physical_dim_names=self._physical_dim_names,
+            _physical_cluster_shape=self.physical_cluster_shape,
+            _physical_cluster_dim_names=self.physical_cluster_dim_names,
         )
 
     def __repr__(self):
@@ -787,6 +816,22 @@ class ShardedTensor:
     shape: tuple[int, ...] | None = None
 
 
+def _to_python_container(value):
+    """Convert ``language.tuple`` values built inside @triton.jit to Python.
+
+    Tuple/list literals written in a kernel become ``language.tuple`` nodes, and
+    their elements can be constexpr wrappers, so neither plain ``isinstance``
+    checks nor the axis normalizers below can consume them directly.
+    """
+    if isinstance(value, tl.tuple):
+        return [_to_python_container(item) for item in value.values]
+    if isinstance(value, list):
+        return [_to_python_container(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_to_python_container(item) for item in value)
+    return tl._unwrap_if_constexpr(value)
+
+
 def sharding(
     mesh: device_mesh,
     split: Sequence[Any] | None = None,
@@ -798,13 +843,15 @@ def sharding(
     This is annotation metadata today. Communication lowering is added in later
     phases.
 
-    On the Enflame backend the split axes must be launch axes: only
-    ``mesh._launch_dim_names`` map onto per-program coordinates the device can
-    address (``node`` / ``device`` coordinates come from FlagCX and are not part
-    of the Triton launch grid), so splitting along them cannot be lowered.
+    On the Enflame backend a split axis has to be a ``block_cluster`` dimension.
     """
+    # Inside a @triton.jit kernel a constexpr parameter carries the mesh, so the
+    # annotation helper has to peel that wrapper before validating.
+    mesh = tl._unwrap_if_constexpr(mesh)
     if not isinstance(mesh, device_mesh):
         raise TypeError(f"mesh must be device_mesh, got {type(mesh).__name__}")
+    split = _to_python_container(split)
+    partial = _to_python_container(partial)
 
     split_specs: list[tuple[str, ...]] = []
     if split is None:
@@ -827,14 +874,13 @@ def sharding(
     if unknown:
         raise ValueError(f"unknown mesh axis names: {unknown}; mesh axes are {mesh.dim_names}")
 
-    # Enflame addresses shards through per-program launch coordinates, so a split
-    # axis has to be one of the mesh's launch axes; node/device axes are runtime
-    # ranks and never name a program coordinate in the launch grid.
+    # On Enflame a cluster replica is indexed by a block_cluster launch axis only.
     if FLAGTREE_BACKEND == "enflame":
-        non_launch = [axis for axis in split_axes if axis not in mesh._launch_dim_names]
-        if non_launch:
-            raise ValueError(f"enflame split axes must be launch axes {mesh._launch_dim_names}, "
-                             f"got {non_launch}")
+        cluster_axes = mesh.physical_cluster_dim_names
+        non_cluster = [axis for axis in split_axes if axis not in cluster_axes]
+        if non_cluster:
+            raise ValueError(f"enflame split axes must be block_cluster dimensions {list(cluster_axes)}, "
+                             f"got {non_cluster}")
 
     overlap = split_set.intersection(partial_set)
     if overlap:
@@ -847,6 +893,14 @@ def sharding(
         partial=tuple(axis for axis in mesh.dim_names if axis in partial_set),
         broadcast=broadcast,
     )
+
+
+# ``sharding`` is also called from inside @triton.jit kernels (for example
+# ``tle.gpu.alloc(..., sharding=tle.sharding(mesh, ...))``). The JIT dependency
+# finder rejects references to plain Python callables, so mark it as a Triton
+# builtin. Only the flag is set: the ``@builtin`` decorator would also demand a
+# ``_semantic`` argument and break the host-side API (Thrive, make_sharded_tensor).
+setattr(sharding, tl.TRITON_BUILTIN, True)
 
 
 def make_sharded_tensor(
@@ -1080,6 +1134,18 @@ def _apply_mesh_cluster_launch(mesh: device_mesh, _semantic: TLESemantic | None)
     existing = tuple(getattr(options, "cluster_dims", (1, 1, 1)))
     if existing != (1, 1, 1) and existing != cluster_dims:
         raise ValueError(f"conflicting cluster_dims: existing={existing}, inferred_from_mesh={cluster_dims}")
+    
+    from triton import _flagtree_backend
+    backend = getattr(_flagtree_backend, "FLAGTREE_BACKEND", "")
+    arch = getattr(options, "arch", None)
+    if backend == "enflame" and arch in ("gcu400", "gcu410"):
+        if cluster_dims[2] != 1:
+            raise ValueError("a non-unit Z dimension is not supported on the Enflame (GCU400/410), "
+                             f"current cluster_dims is {cluster_dims}")
+        if _prod(cluster_dims) > 6:
+            raise ValueError("more than six CTAs is not supported on the Enflame (GCU400/410), "
+                             f"current used CTAs is {_prod(cluster_dims)}")
+
     object.__setattr__(options, "cluster_dims", cluster_dims)
     return cluster_dims
 
