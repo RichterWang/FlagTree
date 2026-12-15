@@ -436,7 +436,7 @@ class device_mesh:
         level_names = [level_name for level_name, _ in topology.items()]
         if "block_cluster" in level_names and "block" in level_names:
             if FLAGTREE_BACKEND == "enflame":
-                raise ValueError(f"enflame does not support block_cluster and block at the same time.")
+                raise ValueError("enflame does not support block_cluster and block at the same time.")
 
         for level_name, level_desc in topology.items():
             if not isinstance(level_name, str) or not level_name:
@@ -474,7 +474,6 @@ class device_mesh:
         self._launch_dim_names = tuple(launch_dim_names)
         self._grid_group_axes = None
         self._grid_group_shape = None
-
 
     @staticmethod
     def _parse_level(level_name: str, level_desc: Any) -> tuple[list[int], list[str]]:
@@ -1134,7 +1133,7 @@ def _apply_mesh_cluster_launch(mesh: device_mesh, _semantic: TLESemantic | None)
     existing = tuple(getattr(options, "cluster_dims", (1, 1, 1)))
     if existing != (1, 1, 1) and existing != cluster_dims:
         raise ValueError(f"conflicting cluster_dims: existing={existing}, inferred_from_mesh={cluster_dims}")
-    
+
     from triton import _flagtree_backend
     backend = getattr(_flagtree_backend, "FLAGTREE_BACKEND", "")
     arch = getattr(options, "arch", None)

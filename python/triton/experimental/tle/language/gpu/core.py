@@ -446,10 +446,11 @@ def memory_space(input, space, _builder=None, _semantic: TLESemantic | None = No
     return input
 
 
-
 _SHARDING_BACKENDS = ("enflame", )
 _SHARDING_ARCHS = ("gcu400", "gcu410")
 _CLUSTER_AXIS_TOKENS = ("cluster_x", "cluster_y", "cluster_z")
+
+
 def _require_sharding_backend(_semantic=None):
     """Reject cluster placement on backends/archs that ignore the placement attrs."""
     from triton import _flagtree_backend
